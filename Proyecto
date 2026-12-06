@@ -1,0 +1,292 @@
+/* Benchmark SpMV (y = A * x) con OpenMP: CSR vs CSC vs COO
+ * Compilar: gcc -O2 -fopenmp -o spmv_openmp spmv_openmp.c -lm */
+
+#include <stdio.h>   /* printf */
+#include <stdlib.h>  /* malloc, calloc, free, srand, rand */
+#include <math.h>    /* fabs (requiere -lm) */
+#include <omp.h>     /* OpenMP: omp_set_num_threads, omp_get_wtime (requiere -fopenmp) */
+
+/* ---- Formatos de matriz dispersa ---- */
+
+/* COO: lista de (fila, columna, valor) */
+typedef struct {
+    int rows, cols, nnz;
+    int *row_idx;
+    int *col_idx;
+    double *values;
+} COOMatrix;
+
+/* CSR: comprimido por filas; row_ptr marca el inicio de cada fila */
+typedef struct {
+    int rows, cols, nnz;
+    int *row_ptr;
+    int *col_idx;
+    double *values;
+} CSRMatrix;
+
+/* CSC: comprimido por columnas; col_ptr marca el inicio de cada columna */
+typedef struct {
+    int rows, cols, nnz;
+    int *col_ptr;
+    int *row_idx;
+    double *values;
+} CSCMatrix;
+
+/* ---- Generación y conversión ---- */
+
+/* Genera una matriz CSR irregular: 1 de cada 10 filas es densa (desbalance de carga) */
+CSRMatrix generate_irregular_csr(int rows, int cols, double avg_density) {
+    CSRMatrix csr;
+    csr.rows = rows;
+    csr.cols = cols;
+    csr.row_ptr = (int *)malloc((rows + 1) * sizeof(int));
+
+    int *row_counts = (int *)malloc(rows * sizeof(int));
+    long total_nnz = 0;
+    srand(42);  /* semilla fija: resultados reproducibles */
+
+    /* Cuántos no nulos tiene cada fila */
+    for (int i = 0; i < rows; i++) {
+        double factor = (i % 10 == 0) ? 8.0 : 0.3;
+        int count = (int)(cols * avg_density * factor);
+        if (count < 1) count = 1;
+        if (count > cols) count = cols;
+        row_counts[i] = count;
+        total_nnz += count;
+    }
+
+    csr.nnz = (int)total_nnz;
+    csr.col_idx = (int *)malloc(csr.nnz * sizeof(int));
+    csr.values = (double *)malloc(csr.nnz * sizeof(double));
+
+    /* Rellena columnas y valores fila por fila */
+    int idx = 0;
+    for (int i = 0; i < rows; i++) {
+        csr.row_ptr[i] = idx;
+        int step = cols / row_counts[i];
+        if (step < 1) step = 1;
+        for (int k = 0; k < row_counts[i]; k++) {
+            int col = (k * step + (i % step)) % cols;
+            csr.col_idx[idx] = col;
+            csr.values[idx] = ((double)(rand() % 100) + 1.0) / 10.0;
+            idx++;
+        }
+    }
+    csr.row_ptr[rows] = idx;
+    free(row_counts);
+    return csr;
+}
+
+/* CSR -> COO: guarda la fila de cada elemento de forma explícita */
+COOMatrix csr_to_coo(const CSRMatrix *csr) {
+    COOMatrix coo;
+    coo.rows = csr->rows;
+    coo.cols = csr->cols;
+    coo.nnz = csr->nnz;
+    coo.row_idx = (int *)malloc(coo.nnz * sizeof(int));
+    coo.col_idx = (int *)malloc(coo.nnz * sizeof(int));
+    coo.values = (double *)malloc(coo.nnz * sizeof(double));
+
+    for (int i = 0; i < csr->rows; i++) {
+        for (int j = csr->row_ptr[i]; j < csr->row_ptr[i + 1]; j++) {
+            coo.row_idx[j] = i;
+            coo.col_idx[j] = csr->col_idx[j];
+            coo.values[j] = csr->values[j];
+        }
+    }
+    return coo;
+}
+
+/* CSR -> CSC: cuenta por columna, acumula y reubica cada elemento */
+CSCMatrix csr_to_csc(const CSRMatrix *csr) {
+    CSCMatrix csc;
+    csc.rows = csr->rows;
+    csc.cols = csr->cols;
+    csc.nnz = csr->nnz;
+    csc.col_ptr = (int *)calloc((csc.cols + 1), sizeof(int));
+    csc.row_idx = (int *)malloc(csc.nnz * sizeof(int));
+    csc.values = (double *)malloc(csc.nnz * sizeof(double));
+
+    /* 1) elementos por columna */
+    for (int j = 0; j < csr->nnz; j++) {
+        csc.col_ptr[csr->col_idx[j] + 1]++;
+    }
+    /* 2) suma acumulada -> inicio de cada columna */
+    for (int c = 0; c < csc.cols; c++) {
+        csc.col_ptr[c + 1] += csc.col_ptr[c];
+    }
+
+    /* 3) coloca cada elemento en su columna */
+    int *offset = (int *)calloc(csc.cols, sizeof(int));
+    for (int i = 0; i < csr->rows; i++) {
+        for (int j = csr->row_ptr[i]; j < csr->row_ptr[i + 1]; j++) {
+            int col = csr->col_idx[j];
+            int dest = csc.col_ptr[col] + offset[col];
+            csc.row_idx[dest] = i;
+            csc.values[dest] = csr->values[j];
+            offset[col]++;
+        }
+    }
+    free(offset);
+    return csc;
+}
+
+/* ---- Kernels SpMV ---- */
+
+/* Versión secuencial (CSR): referencia de corrección */
+void spmv_sequential(const CSRMatrix *A, const double *x, double *y) {
+    for (int i = 0; i < A->rows; i++) {
+        double sum = 0.0;
+        for (int j = A->row_ptr[i]; j < A->row_ptr[i + 1]; j++) {
+            sum += A->values[j] * x[A->col_idx[j]];
+        }
+        y[i] = sum;
+    }
+}
+
+/* CSR paralelo: cada hilo tiene sus propias filas, no necesita atomic.
+ * dynamic_sched: 1 = dynamic, 0 = static */
+void spmv_csr(const CSRMatrix *A, const double *x, double *y, int dynamic_sched, int chunk) {
+    if (dynamic_sched) {
+        #pragma omp parallel for schedule(dynamic, chunk)
+        for (int i = 0; i < A->rows; i++) {
+            double sum = 0.0;
+            for (int j = A->row_ptr[i]; j < A->row_ptr[i + 1]; j++) {
+                sum += A->values[j] * x[A->col_idx[j]];
+            }
+y[i] = sum;
+        }
+    } else {
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < A->rows; i++) {
+            double sum = 0.0;
+            for (int j = A->row_ptr[i]; j < A->row_ptr[i + 1]; j++) {
+                sum += A->values[j] * x[A->col_idx[j]];
+            }
+            y[i] = sum;
+        }
+    }
+}
+
+/* COO paralelo: se reparten elementos; varios pueden caer en la misma fila,
+ * por eso la suma sobre y[] es atomic (cuello de botella) */
+void spmv_coo(const COOMatrix *A, const double *x, double *y, int chunk) {
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < A->rows; i++) y[i] = 0.0;
+
+    #pragma omp parallel for schedule(dynamic, chunk)
+    for (int k = 0; k < A->nnz; k++) {
+        double prod = A->values[k] * x[A->col_idx[k]];
+        #pragma omp atomic
+        y[A->row_idx[k]] += prod;
+    }
+}
+
+/* CSC paralelo: se reparten columnas; columnas distintas escriben en las
+ * mismas filas de y[], por eso la suma es atomic */
+void spmv_csc(const CSCMatrix *A, const double *x, double *y, int chunk) {
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < A->rows; i++) y[i] = 0.0;
+
+    #pragma omp parallel for schedule(dynamic, chunk)
+    for (int c = 0; c < A->cols; c++) {
+        double xc = x[c];
+        for (int k = A->col_ptr[c]; k < A->col_ptr[c + 1]; k++) {
+            double prod = A->values[k] * xc;
+            #pragma omp atomic
+            y[A->row_idx[k]] += prod;
+        }
+    }
+}
+
+/* Máximo error absoluto entre dos vectores (validación numérica) */
+double max_error(const double *y_ref, const double *y_test, int n) {
+    double err = 0.0;
+    for (int i = 0; i < n; i++) {
+        double diff = fabs(y_ref[i] - y_test[i]);
+        if (diff > err) err = diff;
+    }
+    return err;
+}
+
+/* ---- Programa principal ---- */
+int main() {
+    int N = 40000;          /* matriz N x N */
+    double density = 0.005; /* densidad base */
+    int reps = 20;          /* repeticiones por medición */
+    int chunk_size = 64;    /* bloque para schedule(dynamic) */
+
+    printf("=== BENCHMARK SpMV CON OPENMP (CSR vs CSC vs COO) ===\n");
+    printf("Dimension de matriz: %d x %d\n", N, N);
+
+    /* Misma matriz en los tres formatos */
+    CSRMatrix csr = generate_irregular_csr(N, N, density);
+    COOMatrix coo = csr_to_coo(&csr);
+    CSCMatrix csc = csr_to_csc(&csr);
+
+    /* Memoria teórica de cada formato (MB) */
+    double mem_csr = ((csr.rows + 1 + csr.nnz) * sizeof(int) + csr.nnz * sizeof(double)) / (1024.0 * 1024.0);
+    double mem_coo = ((2 * coo.nnz) * sizeof(int) + coo.nnz * sizeof(double)) / (1024.0 * 1024.0);
+    double mem_csc = ((csc.cols + 1 + csc.nnz) * sizeof(int) + csc.nnz * sizeof(double)) / (1024.0 * 1024.0);
+
+    printf("Elementos no nulos (NNZ): %d (Densidad real: %.3f%%)\n", csr.nnz, (100.0 * csr.nnz) / ((double)N * N));
+    printf("Memoria -> CSR: %.2f MB | CSC: %.2f MB | COO: %.2f MB\n\n", mem_csr, mem_csc, mem_coo);
+
+    /* x = entrada, y_ref = referencia, y_test = resultado a validar/medir */
+    double *x = (double *)malloc(N * sizeof(double));
+    double *y_ref = (double *)malloc(N * sizeof(double));
+    double *y_test = (double *)malloc(N * sizeof(double));
+    for (int i = 0; i < N; i++) x[i] = 1.0;
+
+    /* Validación: cada formato paralelo contra la versión secuencial */
+    spmv_sequential(&csr, x, y_ref);
+    omp_set_num_threads(4);
+    spmv_csr(&csr, x, y_test, 1, chunk_size);
+    double err_csr = max_error(y_ref, y_test, N);
+    spmv_coo(&coo, x, y_test, chunk_size * 16);
+    double err_coo = max_error(y_ref, y_test, N);
+    spmv_csc(&csc, x, y_test, chunk_size);
+    double err_csc = max_error(y_ref, y_test, N);
+    printf("Validacion numerica (Error max) -> CSR: %.2e | COO: %.2e | CSC: %.2e\n\n", err_csr, err_coo, err_csc);
+
+    int thread_counts[] = {1, 2, 4, 8};
+
+    printf("Hilos | CSR-Static(ms) | CSR-Dynamic(ms) | CSC-Dynamic(ms) | COO-Dynamic(ms)\n");
+    printf("-----------------------------------------------------------------------------\n");
+
+    /* Medición: tiempo promedio (ms) de cada kernel por cantidad de hilos */
+    for (int t = 0; t < 4; t++) {
+        int threads = thread_counts[t];
+        omp_set_num_threads(threads);
+        double t0, t1;
+
+        t0 = omp_get_wtime();
+        for (int r = 0; r < reps; r++) spmv_csr(&csr, x, y_test, 0, chunk_size);
+        t1 = omp_get_wtime();
+        double t_csr_stat = ((t1 - t0) / reps) * 1000.0;
+
+        t0 = omp_get_wtime();
+        for (int r = 0; r < reps; r++) spmv_csr(&csr, x, y_test, 1, chunk_size);
+        t1 = omp_get_wtime();
+        double t_csr_dyn = ((t1 - t0) / reps) * 1000.0;
+
+        t0 = omp_get_wtime();
+        for (int r = 0; r < reps; r++) spmv_csc(&csc, x, y_test, chunk_size);
+        t1 = omp_get_wtime();
+        double t_csc_dyn = ((t1 - t0) / reps) * 1000.0;
+t0 = omp_get_wtime();
+        for (int r = 0; r < reps; r++) spmv_coo(&coo, x, y_test, chunk_size * 16);
+        t1 = omp_get_wtime();
+        double t_coo_dyn = ((t1 - t0) / reps) * 1000.0;
+
+        printf("%5d | %14.3f | %15.3f | %15.3f | %15.3f\n",
+               threads, t_csr_stat, t_csr_dyn, t_csc_dyn, t_coo_dyn);
+    }
+
+    /* Liberar memoria */
+    free(csr.row_ptr); free(csr.col_idx); free(csr.values);
+    free(coo.row_idx); free(coo.col_idx); free(coo.values);
+    free(csc.col_ptr); free(csc.row_idx); free(csc.values);
+    free(x); free(y_ref); free(y_test);
+    return 0;
+}
